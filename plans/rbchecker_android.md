@@ -17,7 +17,8 @@
 - Tracks: search across all tracks with a clear button, alphabetical order.
 - Playlists and History: index (tab) → **detail screen** with back header, navigation transition, and an in-place filter bar with a clear button.
 - Favorites: local Room list, swipe-to-delete with undo, bulk clear from the overflow menu, survives drive swaps.
-- **Track detail screen** with metadata, artwork, Media3 playback, half waveform fitted to screen, tap-to-seek, hot cue markers, plain `Slider` fallback when ANLZ is missing.
+- **Track detail screen** with metadata, artwork, a single Play button (loads and starts the track in the player), a non-interactive waveform preview and non-interactive hot cue markers (letter + colour).
+- **Global mini player** pinned to the bottom of every screen: 44 dp tall, appears only once a track has been started. Left: artwork thumbnail with an overlaid play/pause button. Next to it: a compact seekable strip showing the waveform and hot cue markers of the currently playing track when available (plain fallback line otherwise). Persists across all tabs and detail screens; playback and seeking happen here, not on the detail screen.
 - Offline use of the last imported library while the USB is disconnected, with a clear stale-data warning.
 - **Localization-ready UI:** all user-facing text in Android string resources, locale-aware number/date formatting, RTL support, and per-app language selection (English default; more locales added by translation files only). See §7.11.
 
@@ -109,11 +110,11 @@ app/
     repository/   LibraryRepository, FavoritesRepository, PlaybackRepository
     cache/        ArtworkCache, AnlzCache  (LRU, app cache dir)
   domain/model/   Track, Playlist, HistorySession, Cue, Favorite, LibraryState, SyncState
-  playback/       PlayerController (Media3)
+  playback/       PlayerController (app-scoped Media3 ExoPlayer), PlaybackSession, PlaybackState
   ui/
     theme/        Color, Type, Theme
-    navigation/   Routes, AppNavHost
-    components/   SearchBar, TrackRow, DetailHeader, CachedBanner, WaveformCanvas, SeekSlider, EmptyState
+    navigation/   Routes, AppNavHost, AppScaffold (hosts global mini player)
+    components/   SearchBar, TrackRow, DetailHeader, CachedBanner, WaveformCanvas, MiniPlayer, SeekStrip, EmptyState
     main/         MainViewModel, MainScreen
     tracks/       TracksViewModel, TracksScreen
     playlists/    PlaylistsViewModel, PlaylistsScreen, PlaylistDetailViewModel, PlaylistDetailScreen
@@ -134,10 +135,16 @@ USB (SAF)
         │
   Repository Flows ──► ViewModel (StateFlow<UiState>) ──► Compose
         │
-  On-demand (detail screen only):
+  On-demand (Track detail preview + mini player for current track):
     Room path + persisted SAF tree URI ──► SAF child
         ├─ artwork file   ──► ArtworkCache (LRU, byte-capped)
         └─ ANLZ .2EX/.EXT ──► AnlzCache  (LRU, byte-capped) ──► WaveformParser
+
+  Global playback (app-scoped, survives navigation):
+    Detail Play button ──► PlaybackRepository/PlayerController (ExoPlayer)
+                                   │ StateFlow<PlaybackState>
+                                   ├──► MiniPlayer (bottom bar, all screens)
+                                   └──► detail Play button state
 ```
 
 ### Key decisions
@@ -153,6 +160,9 @@ USB (SAF)
   - else `t:<sha256(normalize(title) + "\u0000" + normalize(artist))>` (last resort; collisions possible).
   Normalization is NFC, trimmed, `Locale.ROOT` lowercase. Never use `Kotlin.hashCode()`; hash each alternative explicitly, not with a chained Elvis expression. The same function runs for `FavoriteEntity.stableKey`, `TrackEntity.stableKey`, and the Track detail route.
 - **Detail screens are proper destinations.** Playlist detail, History detail, and Track detail are NavHost destinations (not inline tab content) so they have their own back stack and transitions. See §7.1.
+- **Global mini player is outside the NavHost.** `AppScaffold` wraps the whole `NavHost`; `MiniPlayer` is its bottom bar (above the navigation-bar inset) so it appears on every destination — all main tabs, Playlist detail, History detail, Track detail — and survives tab switches and navigation transitions. Every screen reserves bottom content padding equal to 44 dp + navigation-bar inset so rows are never hidden behind it; `MiniPlayer` is hidden when `PlaybackState.currentTrack == null` (no track started yet). See §7.12.
+- **Playback is app-scoped, not screen-scoped.** `PlayerController`/`PlaybackRepository` is a Hilt `@Singleton` owned by the application, exposing `StateFlow<PlaybackState>`; it is not tied to `TrackDetailViewModel` and is not released on navigation. The Track detail screen only asks it to load/start a track; the mini player (hosted above the `NavHost` in `AppScaffold`) is the only transport UI. No background playback/foreground service or notification in MVP: playback continues across in-app screens and rotation, pauses when the app goes to background (`ON_STOP`), and stops when the process ends. See §7.12.
+- **Waveform is loaded once per track.** A `WaveformRepository` (backed by `AnlzCache` + Room hot-cue rows) exposes `Flow<TrackWaveform?>` keyed by `stableKey`; Track detail's preview and the mini player's seek strip consume the same instance. If unavailable (drive absent, no ANLZ, parse failure) both show no waveform; the mini player falls back to a plain progress/seek line.
 - **No user-facing strings in code.** Composables read `stringResource(...)`; ViewModels expose typed state/errors with `@StringRes` ids and format args, never resolved text. See §7.11.
 
 ---
@@ -253,7 +263,7 @@ data class FavoriteEntity(
 - `ArtworkCache`: resolves `image.path` (case-insensitive SAF lookup from the persisted tree) → JPEG, downsamples with `inSampleSize` on `Dispatchers.IO`, stores the small JPEG under `cacheDir/onDemand/artwork/<volumeId>/<stableKey>` (decoded bitmaps only in an in-memory LRU, never as files). If `image.path` is missing/unresolvable the UI shows the placeholder; embedded-artwork fallback (§7.9) is only attempted while the audio file is reachable on the connected drive.
 - `AnlzCache`: resolves `content.analysisDataFilePath` via SAF and copies the available siblings (`.2EX`, `.EXT`, `.DAT`) into `cacheDir/onDemand/anlz/<volumeId>/<stableKey>/`. Waveform source order: `.2EX` (PWV6 **or** PWV7), then `.EXT` (PWV5), then `.DAT` (PWV2/PWAV preview only, used if nothing better exists). Each file is parsed by walking `PMAI` tags; entry width/count come from the tag header, never a fixed 1200 columns.
 - Both LRU with per-cache byte caps (64 MB each) plus a shared running total; evict least-recently-used entries when over cap. Clear on `onTrimMemory` pressure only in memory; disk entries are cleared on disconnect, `volumeId` change, and successful import.
-- Populated on demand when Track detail opens **only while the drive is connected and the file exists**. In `Stale` state nothing is read from the drive and none of these cached derivatives are shown (artwork placeholder, disabled seek `Slider`); the caches are purged on disconnect. Returning from Stale after reconnecting re-populates on demand.
+- Populated on demand when Track detail opens or when a track is started in the player, **only while the drive is connected and the file exists**. In `Stale` state nothing is read from the drive and none of these cached derivatives are shown (detail: placeholder/no waveform; mini player: no artwork, plain disabled seek line); the caches are purged on disconnect. Returning from Stale after reconnecting re-populates on demand.
 
 ### 6.7 Room migrations
 
@@ -302,6 +312,7 @@ LinearProgressIndicator (only while SyncState is Copying/Importing)  // directly
 CachedBanner (only in Stale state)
 PrimaryTabRow: [Tracks] [Playlists] [History] [Favorites]   // icon + text
 Content for selected tab
+MiniPlayer (44 dp, global bottom bar above nav inset, only after a track is started)  // §7.12
 ```
 
 **Sync progress (below the header):**
@@ -438,15 +449,15 @@ Same UX as Playlists (§7.6), including the filter bar:
 
 ### 7.9 Track detail screen (`TrackRoute`)
 
-The screen is a **scrollable** column (`LazyColumn`/`verticalScroll`) so artwork + metadata + waveform + controls + hot cue chips fit in landscape and at 200% font scale. Top to bottom:
+The screen is a **scrollable** column (`LazyColumn`/`verticalScroll`) so artwork + metadata + waveform + play button fit in landscape and at 200% font scale. Top to bottom:
 
-1. Back header with track title (scrolls or pinned `TopAppBar`; pinned is fine and simpler).
+1. Back header with track title (pinned `TopAppBar` is fine).
 2. Artwork: shown only if a real artwork source loads from the connected drive; otherwise a fixed-size placeholder box with `Icons.Default.MusicNote` (no image). Height capped (e.g. 40% of viewport, max 320 dp) and never a fixed pixel size that breaks small/landscape screens.
 3. Title, artist, album, BPM, key, rating, duration.
-4. Waveform area (§7.10) — only when a waveform file is available on the connected drive; otherwise the `Slider` fallback.
-5. Transport: play/pause, current time / duration.
-6. Hot cue chips (A–H) if present (the primary tap targets for cues).
-7. If the track disappears from the library while this screen is open (drive swap/re-import), pop back or show a localized “not in current library” state — no crash, no stale data.
+4. **Single Play button** (localized label/icon, disabled in `Stale`, hidden or disabled if unresolved): tapping loads this track into the app-scoped player and starts playback. There is **no play/pause toggling, no transport row and no seekable waveform/Slider on this screen** — once started, all transport and seeking live in `MiniPlayer` (§7.12). While this track is already the current track the button shows a “Playing” state (still no second control).
+5. **Waveform preview** (§7.10) — a static, non-interactive half waveform of the whole track, shown only when a waveform file is available on the connected drive. No playhead, no tap-to-seek, no `Slider` here; if unavailable, show no waveform (optionally a short muted “No waveform available” caption).
+6. **Hot cue markers** (A–H) as a non-interactive legend/strip when available: each item shows the cue letter and its colour (coloured dot/chip background), no buttons, no tap handling, no editing. If there are no hot cues, render nothing.
+7. If the track disappears from the library while this screen is open (drive swap/re-import), pop back or show a localized “not in current library” state — no crash, no stale data. If it is the currently playing track in the mini player, the mini player keeps showing its snapshot/state until playback stops.
 
 **Artwork resolution order (only while `Connected` and the file exists on the drive):**
 
@@ -457,20 +468,34 @@ The screen is a **scrollable** column (`LazyColumn`/`verticalScroll`) so artwork
 
 In `Stale` state (drive disconnected) the chain is not attempted: no artwork is displayed (placeholder only), even if a cache existed earlier — caches are cleared on disconnect (§6.6).
 
-**Playback:** Media3 `ExoPlayer` with the SAF child document URI of the audio file. Configure audio attributes (usage media, content type music) and audio focus handling; pause/stop on headphone unplug; release in `ViewModel.onCleared()` (also stop when leaving the detail destination — no background playback in MVP). In `Stale` state, disable play and show “Connect the USB drive to play this track”.
+**Playback ownership:** the detail screen only calls `PlaybackRepository.play(track)`; the app-scoped `PlayerController` (Media3 `ExoPlayer` with the SAF child document URI of the audio file, audio attributes/dis focus, pause on headphone unplug) owns playback, keeps running across navigation/tab switches, and is **not** released on `onCleared`/screen exit. Release happens only on process end; pause when the app leaves the foreground (no background service in MVP). In `Stale` state, disable the Play button and show “Connect the USB drive to play this track”.
 
 ### 7.10 Waveform
 
-- Parse the ANLZ tag stream (`PMAI` header; tags with `fourcc`, `len_header`, `len_tag`) per `pyrekordbox/anlz`. Waveform source order: `.2EX` (PWV6 or **PWV7**), then `.EXT` (PWV5), then `.DAT` (PWV2/PWAV tiny preview as last resort). **Never hardcode 1200 columns**: read `len_entry_bytes` and `len_entries` from the tag header and validate `len_entry_bytes * len_entries <= len_tag - len_header` (also enforce a sane max file size). Unknown tags are skipped via `len_tag`; malformed/truncated files fail gracefully to the Slider.
+Two renderings consume one parsed `TrackWaveform` (stableKey, bars, durationMs) from `WaveformRepository`:
+
+- **Detail preview** — static, non-interactive, full-width half waveform for the whole track.
+- **Mini-player strip** — same data squeezed into the 44 dp bar, interactive for seeking (§7.12).
+
+Shared parsing:
+
+- Parse the ANLZ tag stream (`PMAI` header; tags with `fourcc`, `len_header`, `len_tag`) per `pyrekordbox/anlz`. Waveform source order: `.2EX` (PWV6 or **PWV7**), then `.EXT` (PWV5), then `.DAT` (PWV2/PWAV tiny preview as last resort). **Never hardcode 1200 columns**: read `len_entry_bytes` and `len_entries` from the tag header and validate `len_entry_bytes * len_entries <= len_tag - len_header` (also enforce a sane max file size). Unknown tags are skipped via `len_tag`; malformed/truncated files fail gracefully (no waveform, plain fallback strip in the mini player).
 - PWV6/PWV7 entries are 3 bytes each (low, mid, high amplitude bands per `pyrekordbox/anlz` model docs; confirm byte order in tests against a real `.2EX` fixture). Derive bar amplitude from the entry (max of bands) and downsample to `widthPx / barWidthPx` buckets taking the max per bucket. PWV5 2-byte entries (if used as fallback) decode height/color bits per ANLZ docs.
 - Draw a **half waveform** on Compose `Canvas`: bars rise from the bottom edge; `drawRect` per bucket. No waveform library.
-- Fit to the available width; height fixed by the composable. Pin the waveform axis to `LayoutDirection.Ltr` (§7.11).
-- Tap-to-seek: `pointerInput { detectTapGestures { offset -> player.seekTo((offset.x / size.width * durationMs).toLong()) } }` only while playback is enabled.
-- Playhead: vertical line driven by the player position, sampled every ~50 ms while playing.
-- Hot cue markers: small coloured ticks at `inUsec / durationUs * width` (non-interactive decoration). **Tap targets are the hot cue chips** below the transport (≥48 dp, localized labels/descriptions) — avoid tiny marker hit areas and gesture conflict with tap-to-seek.
-- **Missing-ANLZ / Stale contract:** if `analysisDataFilePath` is null, the drive is disconnected (`Stale`), the file is absent, or parsing fails → **do not display a waveform**; render a plain Material 3 `Slider` bound to the same seek callback. In `Stale` the Slider and play button are disabled. In `Stale` no cache lookup is performed at all. Same fallback code path in all cases.
+- Fit to the available width; height fixed by the composable (preview ~64–96 dp, strip fills mini-player height). Pin the waveform axis to `LayoutDirection.Ltr` (§7.11).
 
-**Caches:** while connected, the detail screen triggers `ArtworkCache` and `AnlzCache` on `Dispatchers.IO`; both return `Result` and never crash the screen; on disconnect/volume change/import they are cleared (§6.6).
+Detail preview (no interaction):
+
+- Static bars; no tap/drag handlers, no playhead, no seek `Slider`. If the waveform is unavailable (no ANLZ, missing file, parse failure, or `Stale`) **no waveform is displayed**.
+- Hot cue markers: coloured ticks at `inUsec / durationUs * width` on the preview **only as decoration**; the letter + colour legend below (§7.9 item 6) carries the identity. Neither the markers nor the legend are touchable.
+
+Mini-player strip (interactive seeking):
+
+- Shows the same waveform bars with a progress overlay/playhead from `PlaybackState.positionMs`, sampled every ~50 ms while playing. Hot cue markers appear as small coloured ticks plus the cue letter (A–H) at the cue position when available; they are **not touchable** (no seek-on-cue, no editing) — only the strip itself is a seek target.
+- Tap-to-seek and horizontal drag: `pointerInput` with `detectTapGestures` + `detectHorizontalDragGestures`; map `x / width` to `durationMs` and call `PlaybackRepository.seekTo(ms)`; update the visual thumb/playhead optimistically during drag then reconcile from player state. Disabled when `Stale`, no track, or player error. Accessibility: localized content description (“Seek”, position/duration) and `ProgressBarRangeInfo`.
+- **Missing-ANLZ / Stale fallback:** if no waveform is available, the same strip renders a plain slim progress track (Material 3 `Slider` appearance, no waveform bars) bound to the same seek callback; in `Stale` it is disabled. Hot cues (from Room) may still be shown as non-touchable markers if the track metadata is known; in `Stale` no drive read occurs.
+
+**Caches:** while connected, Track detail and the mini player trigger `ArtworkCache` and `AnlzCache` on `Dispatchers.IO`; both return `Result` and never crash the screen; on disconnect/volume change/import they are cleared (§6.6). Detail never downloads audio or waveform for a track that is only being viewed; starting playback is what warms the mini-player waveform/artwork.
 
 ### 7.11 Localization and text
 
@@ -485,6 +510,34 @@ All English UI strings quoted in §7 are resource entries, not hardcoded literal
 - **Domain data is not translated.** Track/artist/album/playlist/cue names come from the Rekordbox library verbatim (they are user data). Only app chrome is localized. Cue letters A–H stay as-is; hot cue labels/chips use localized descriptions.
 - **Search and sort are language-aware where it matters.** Store `titleForSearch`/`artistForSearch` normalized with `Locale.ROOT` (never the display locale) plus case/diacritic folding for matching; display keeps the original text. SQLite `NOCASE`/`LIKE` only case-folds ASCII, so full locale collation is not available from SQL — sorting by a normalized key is the MVP contract, documented as a known limitation rather than silently mis-sorting. Do not call `lowercase()` without an explicit locale.
 - **Test locales.** Use the Android pseudo-locales (`en-XA` for accented/expanded text, `ar-XB` for RTL) in development builds/screenshots; a real RTL locale (e.g. `ar`) in the manual matrix.
+
+### 7.12 Global mini player
+
+**Placement and visibility.**
+
+- Hosted in `AppScaffold` as the bottom bar around the whole `NavHost`, so it is available on **every screen**: Tracks, Playlists index, History index, Favorites, Playlist detail, History detail, Track detail. It survives tab switches, navigation push/pop, and rotation (state comes from the app-scoped `PlaybackRepository`).
+- Content height **44 dp** (explicit product requirement) placed above the navigation-bar inset; the bar background extends under the system nav inset. Every screen's scrollable content gets bottom padding = 44 dp + nav inset (+ gesture inset) so the last row is fully visible. When hidden, no padding is reserved.
+- **Hidden until playback is started:** visible only when `PlaybackState.currentTrack != null` (a track was loaded via Track detail's Play button and playback started, even if later paused/ended). It stays visible while paused, buffering, or on error after start; it disappears only when there is no current track (fresh app start; optionally a stop/clear action if added later). It does not show merely because a Track detail screen is open.
+
+**Layout (left → right), single row, no text title except accessibility:**
+
+```text
+[ artwork (44x44) + overlaid play/pause icon ] [ seekable strip: waveform + hot-cue ticks/letters ] 
+```
+
+- **Left (44×44 dp):** square artwork thumbnail (loaded through `ArtworkCache` only while the drive is connected and the file exists; no artwork shown/neutral placeholder background when unavailable, e.g. `Stale`) with the **play/pause button overlaid on top of the artwork** (scrim + centered `PlayArrow`/`Pause` icon, localized content description “Play”/“Pause”). Tapping toggles `PlaybackRepository.togglePlayPause()`. The 44 dp height is the user-specified spec; keep the icon ≥24 dp and ensure the hit area does not steal the adjacent seek strip's touches (44 dp width committed to this control). While buffering, show a small progress indeterminate indicator in place of the icon.
+- **Right (remaining width):** the **seekable strip** filling the 44 dp height (with small vertical padding). It renders the current track's waveform bars and hot cue markers (letter + colour) if available, with current progress/playhead. If waveform/hot cues are unavailable, render a plain slim seek track (progress line + small thumb) with no bars. Hot cue marks are **non-interactive labels** (letter + color, if available) — no tap target, no edit, no seek-on-cue; the whole strip is one seek gesture area (tap = seek, horizontal drag = scrub). Disabled seek in `Stale`/error; the strip still displays the track progress if the player state is known.
+- Optional tiny time readout? No — 44 dp is too tight; show position/duration in the seek strip's accessibility state and on Track detail metadata only.
+- The bar does not show a title/artist marquee in 44 dp; the current track identity is conveyed to accessibility via content description on the bar (“Now playing: title — artist”); visual identity is the artwork + waveform. (If a title is required later, it would increase height beyond 44 dp.)
+
+**Data and behavior.**
+
+- Subscribes to `PlaybackRepository.state: StateFlow<PlaybackState>` (`currentTrack`, `isPlaying`, `isBuffering`, `positionMs`, `durationMs`, `error`) and to `WaveformRepository.waveform(stableKey)` (Room hot cues + cached ANLZ).
+- Play/pause button and seek strip call the same repository methods as any future transport; no screen-local player exists. `TrackDetailViewModel` holds no ExoPlayer; the detail Play button only calls `play(track)`.
+- If playback reaches the end: state becomes paused/ended at duration; mini player stays visible with Play icon so the user can restart.
+- Drive unplugged / `Stale`: if audio is playing and the URI becomes unavailable, ExoPlayer errors → pause, disable play/seek, keep the bar visible with the track snapshot and a localized error state; no cached art/waveform is shown (cleared on disconnect).
+- Localization: every icon content description, “Now playing” summary, error and progress semantics string is in `strings.xml`. RTL: bar order mirrors (artwork at start/left in LTR → right in RTL); the waveform time axis stays pinned LTR inside the strip (§7.11) so seek math is direction-independent.
+- Accessibility: play/pause button labelled and focusable; seek strip exposes `ProgressBarRangeInfo` + localized “Seek” description; hot cue marks have no separate semantics (decorative) but the “Now playing” summary can include cue count; 44 dp bar height is per spec (note: below Material's 48 dp recommendation; keep adjacent touch regions non-overlapping and verify with Accessibility Scanner).
 
 ---
 
@@ -555,13 +608,15 @@ Tasks are written for an agent to execute in order. Each has a verifiable accept
 
 | ID | Task | Acceptance |
 |---|---|---|
-| P6-1 | `TrackRoute` screen with back header and metadata block | Opens from any track row |
+| P6-1 | `TrackRoute` screen with back header, metadata block, **single Play button** (loads/starts in global player), static waveform preview, non-interactive hot cue letter+colour markers — no transport row, no seek bar, no touchable cues | Opens from any resolved track row; Play starts playback; no seek/tap-to-seek on preview; Play disabled in Stale |
 | P6-2 | `ArtworkCache` + `TrackArtwork` with the fallback chain per §7.9; **only when Connected and file exists** | Connected: file artwork/embedded fallback works; missing/unavailable => placeholder. Disconnected/Stale: no artwork shown (placeholder only), no drive read |
-| P6-3 | `PlayerController` wrapping ExoPlayer; prepare/play/pause/seek/release; audio focus/headphone unplug | Audio plays from SAF URI; release on `onCleared`/screen exit; disabled in Stale |
-| P6-4 | `AnlzLocator` + `AnlzParser` + `WaveformParser` (PWV6/PWV7, PWV5 fallback) per pyrekordbox ANLZ docs; copy `.2EX`/`.EXT`/`.DAT` siblings to `AnlzCache` | Unit tests on synthetic PWV6/PWV7 bytes and a real fixture; unknown tags skipped; malformed file returns `Result` failure |
-| P6-5 | `WaveformCanvas`: downsample, draw (LTR), tap-to-seek, playhead, hot cue tick markers + cue chips as tap targets | Tap position maps to correct time; cue chip seeks; no waveform rendered when unavailable |
-| P6-6 | Missing-ANLZ / unavailable / Stale => plain disabled-or-enabled `Slider` (per state), **no waveform/artwork shown when drive unavailable** | Contract verified for missing analysis file, parse failure, and disconnected Stale state |
+| P6-3 | App-scoped `PlayerController` + `PlaybackRepository` (Hilt `@Singleton`) wrapping ExoPlayer; `StateFlow<PlaybackState>`; prepare/play/pause/toggle/seek/error; audio focus/headphone unplug; pause on background | Audio plays from SAF URI and continues across navigation/tab switch/rotation; NOT released on `onCleared`; disabled in Stale; only one ExoPlayer instance |
+| P6-4 | `AnlzLocator` + `AnlzParser` + `WaveformParser` (PWV6/PWV7, PWV5 fallback) per pyrekordbox ANLZ docs; copy `.2EX`/`.EXT`/`.DAT` siblings to `AnlzCache`; shared `WaveformRepository` | Unit tests on synthetic PWV6/PWV7 bytes and a real fixture; unknown tags skipped; malformed file returns `Result` failure; one parse per track shared by detail + mini |
+| P6-5 | `WaveformCanvas` (detail preview): downsample, draw half-waveform LTR, static hot cue tick markers; separate non-touchable hot cue legend with letter + colour | Preview has no pointerInput; no waveform rendered when unavailable; no touch targets on cues |
+| P6-6 | Mini-player **seekable strip**: interactive waveform with progress/playhead, tap + horizontal-drag seek, hot cue ticks/letters (non-touchable), plain progress-line fallback when waveform missing, disabled in Stale/error | Tap/drag maps to correct time; cues not tappable; fallback renders without waveform; no drive read in Stale |
 | P6-7 | LRU byte caps for both caches; clear on disconnect, volume change, successful import | Cache stays under configured cap; no stale artwork/waveform after disconnect/import |
+| P6-8 | `AppScaffold` + `MiniPlayer` (44 dp): bottom bar above nav inset on every screen; hidden until first playback start; left 44 dp artwork with overlaid play/pause button; right seek strip; bottom content padding on all screens; localized/accessibility semantics | Visible on every tab/detail after start, not before; play/pause toggles; seek strip works; content never hidden behind bar in LTR/RTL, gesture/3-button nav; hidden state reserves no space |
+| P6-9 | Mini-player state/lifecycle: stays visible when paused/buffering/ended/error; handles disconnect during playback; track end → paused at duration; rotation/navigation preserves state | Start on detail → navigate everywhere → bar persists; unplug → playback pauses/errors, bar visible with no cached image; app restart → hidden |
 
 ### Phase 7 — Polish and QA
 
@@ -579,7 +634,7 @@ Tasks are written for an agent to execute in order. Each has a verifiable accept
 - **Unit:** mapper (fake cursors), stable-key derivation, PWV6 downsampling, cue-kind mapping.
 - **Room:** in-memory DAO tests for search, playlist counts, ordering, favorite append/delete-compact/clear.
 - **Fixture DB:** generate a tiny SQLCipher `exportLibrary.db` from a script for CI/local tests. Real rekordbox exports/USB fixtures go in a gitignored local dir (e.g. `testdata/local/`) and are never committed.
-- **Instrumented/UI:** tab switching, search filtering with clear button, playlist drill-down and back, detail filter bar (persists across track-detail back/forward, clears only via ×), stale banner, progress bar + success/failure toast, missing-ANLZ Slider fallback, no-artwork/no-waveform when disconnected, favorites swipe+undo, clear-favorites dialog, unresolved favorite not tappable, empty-search clear, locale switch re-render, RTL layout smoke test (`ar-XB`).
+- **Instrumented/UI:** tab switching, search filtering with clear button, playlist drill-down and back, detail filter bar (persists across track-detail back/forward, clears only via ×), stale banner, progress bar + success/failure toast, mini player hidden before play / visible on every screen after play, play/pause toggle, seek strip tap/drag, waveform + non-touchable cue letters, plain fallback strip on missing ANLZ, no-artwork/no-waveform when disconnected, detail has static preview only + single Play button, favorites swipe+undo, clear-favorites dialog, unresolved favorite not tappable, empty-search clear, locale switch re-render, RTL layout smoke test (`ar-XB`).
 - **Localization checks:** lint `HardcodedText`/`SetTextI18n`; pseudo-locales `en-XA` and `ar-XB` screenshots; plural forms (1 vs N tracks); BPM/duration/date formatting under a comma-decimal and an RTL locale; 200% font scale.
 - **Manual matrix:** FAT32/exFAT drive · drive with no artwork · drive with no ANLZ · drive with zero playlists · unplug during sync · drive swap while viewing `Stale` · long-text locale (e.g. German) · RTL locale (e.g. Arabic) · real OneLibrary export fixture (sanity check against pyrekordbox output).
 
@@ -601,6 +656,9 @@ Tasks are written for an agent to execute in order. Each has a verifiable accept
 | `stableKey` collisions / drift across drives | Key on-demand caches by `volumeId + stableKey`; clear on disconnect/volume change/import; stableKey uses explicit SHA-256 hex with source prefix; favorites keep snapshot data |
 | Undo correctness on swipe-delete / bulk clear | Delete-and-compact is transactional; undo restores saved snapshot+position; bulk clear invalidates pending undo token; covered by P5-1 DAO tests |
 | Detail filter state accidentally reset | Filter `StateFlow` lives in the route-scoped detail ViewModel (not hoisted); it survives forward nav to Track detail and back, resets only on explicit clear or when the detail route is popped |
+| Player tied to screen lifecycle / duplicate ExoPlayers | Single Hilt `@Singleton` `PlayerController` + `PlaybackRepository`; only the repository exposes state; detail never creates or releases a player. Tests assert one instance survives navigation/rotation |
+| 44 dp mini player hides list content or breaks insets | `AppScaffold` bottom bar + content bottom padding = 44 dp + nav inset on every screen; test gesture & 3-button nav, LTR/RTL, hidden vs visible |
+| Mini-player waveform/hot cues unavailable (no ANLZ / disconnected) | Strip falls back to a plain progress line; artwork/caches cleared on disconnect and not shown in Stale; hot cue letters/colours read from Room so they display even if waveform file missing, but are never touchable |
 
 ---
 
@@ -614,8 +672,8 @@ A user can:
 4. Star/unstar tracks in the browser tabs; the Favorites tab reflects it.
 5. Open Playlist and History **detail screens** with a back header, a navigation transition, and a **filter bar with a clear button** under the header.
 6. Swipe-delete a favorite with undo, and bulk-clear favorites from the overflow menu.
-7. Open a **Track detail screen** with artwork, Media3 playback, a tappable half waveform (or a plain `Slider` when ANLZ is missing), and hot cue markers.
-8. Disconnect the drive and still browse the library, with a stale-data banner, favorites intact, playback disabled, and **no artwork/waveform shown** (placeholder/Slider only) because the drive is unavailable.
+7. Open a **Track detail screen** with artwork, a static waveform preview and non-interactive hot cue letter+colour markers; a single Play button loads and starts playback in the **44 dp global mini player**, which appears at the bottom of every screen from then on with artwork-under-play/pause on the left and a seekable waveform/hot-cue strip (or plain progress line when unavailable) on the right. Playback and seeking happen only in the mini player; hot cues are never editable/tappable.
+8. Disconnect the drive and still browse the library, with a stale-data banner, favorites intact, playback disabled, and **no artwork/waveform shown** (placeholder/no waveform on detail; plain disabled seek line in the mini player) because the drive is unavailable.
 9. Reconnect a different drive and see the library replaced, favorites preserved, caches invalidated; unavailable artwork/waveform reappear only when loaded from a connected drive.
 10. Use the app in the system language (and, on Android 13+, pick a per-app language): every app label/error/empty state is translated from resources, numbers/dates use locale formatting, and an RTL locale mirrors the UI (waveform time axis stays left-to-right).
 
